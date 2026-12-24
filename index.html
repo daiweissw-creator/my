@@ -6,20 +6,34 @@
     <title>集市撤展结算与盘点系统</title>
     <!-- 防盗链关键头 -->
     <meta name="referrer" content="no-referrer">
-    <!-- 引入 SheetJS（含国内 CDN 自动降级容错） -->
+    <!-- 引入 SheetJS（多 CDN 自动超时切换，避免单个 CDN 卡死） -->
     <script>
         (function loadXLSX() {
             const cdns = [
-                "https://cdn.bootcdn.net/ajax/libs/xlsx/0.18.5/xlsx.full.min.js",
                 "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js",
+                "https://cdn.bootcdn.net/ajax/libs/xlsx/0.18.5/xlsx.full.min.js",
                 "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"
             ];
             let idx = 0;
             function tryLoad() {
-                if (idx >= cdns.length) return;
+                if (typeof window.XLSX !== 'undefined' || idx >= cdns.length) return;
                 const s = document.createElement('script');
                 s.src = cdns[idx++];
-                s.onerror = tryLoad;
+                let done = false;
+                const timer = setTimeout(() => {
+                    if (!done && typeof window.XLSX === 'undefined') {
+                        done = true;
+                        tryLoad();
+                    }
+                }, 4000);
+                s.onload = () => { done = true; clearTimeout(timer); };
+                s.onerror = () => {
+                    if (!done) {
+                        done = true;
+                        clearTimeout(timer);
+                        tryLoad();
+                    }
+                };
                 document.head.appendChild(s);
             }
             tryLoad();
@@ -682,11 +696,24 @@
     let currentFilter = 'all';
     let currentMainTab = 'pending';
 
-    // 记录正在执行“盘点完毕/撤销”过渡动画的条目，防止连续操作或重绘导致状态丢失
     const transitioningSet = new Set();
     const hidingSet = new Set();
-    // 缓存 GitHub 仓库文件信息（包含 download_url 兜底）
+    // 缓存 GitHub 仓库文件元信息（sha 供 GitHub API 备用拉取，避免被墙的 raw.githubusercontent.com）
     let cloudFileMap = {};
+
+    // 带超时保护的 fetch，彻底避免网络卡顿导致一直显示“拉取中...”
+    async function fetchWithTimeout(url, timeoutMs = 10000) {
+        if (typeof AbortController === 'undefined') {
+            return fetch(url);
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            return await fetch(url, { signal: controller.signal });
+        } finally {
+            clearTimeout(timer);
+        }
+    }
 
     function initApp() {
         try {
@@ -765,7 +792,6 @@
         const stockData = currentEvent.data;
         const query = document.getElementById('searchInput').value.trim().toLowerCase();
 
-        // 计算大盘统计
         const totalSKU = stockData.length;
         let completedCount = 0;
         let pendingCount = 0;
@@ -788,7 +814,6 @@
         document.getElementById('tabPending').innerText = `待盘点明细 (${pendingCount})`;
         document.getElementById('tabCompleted').innerText = `已盘点明细 (${completedCount})`;
 
-        // 过滤当前标签与筛选条件
         const filtered = stockData.filter(item => {
             if (item.status !== currentMainTab) return false;
 
@@ -928,7 +953,6 @@
         });
     }
 
-    // 盘点完毕：1.2秒绿色确认提示 + 0.3秒淡出动画（总计约1.5秒进入已盘点）
     function markCompleted(id) {
         const targetEventId = appData.currentId;
         const transKey = `${targetEventId}_${id}`;
@@ -1121,7 +1145,7 @@
         refreshView();
     }
 
-    // --- GitHub 仓库读取与下载 ---
+    // --- GitHub 仓库读取与下载（带超时保护与三通道切换，彻底移除易卡死的 raw.githubusercontent.com） ---
     async function loadCloudFileList() {
         const selectObj = document.getElementById('cloudFileSelect');
         const btnObj = document.getElementById('cloudFetchBtn');
@@ -1132,7 +1156,7 @@
 
         try {
             const url = `https://api.github.com/repos/${GITHUB_USER}/${GITHUB_REPO}/contents/?t=${Date.now()}`;
-            const response = await fetch(url);
+            const response = await fetchWithTimeout(url, 10000);
 
             if (response.status === 403) {
                 throw new Error('GitHub API 请求超限(每小时60次)，请稍后再试');
@@ -1158,7 +1182,10 @@
             }
 
             excelFiles.forEach(f => {
-                cloudFileMap[f.name] = f.download_url || '';
+                cloudFileMap[f.name] = {
+                    sha: f.sha || '',
+                    size: f.size || 0
+                };
             });
 
             selectObj.innerHTML = excelFiles.map((f, index) =>
@@ -1168,13 +1195,14 @@
             btnObj.disabled = false;
         } catch (error) {
             console.error(error);
-            selectObj.innerHTML = `<option value="">❌ ${escapeHtml(error.message)}</option>`;
+            const msg = error.name === 'AbortError' ? '请求超时，请点右上角刷新列表重试' : error.message;
+            selectObj.innerHTML = `<option value="">❌ ${escapeHtml(msg)}</option>`;
         }
     }
 
     function ensureXLSXReady() {
         if (typeof XLSX === 'undefined') {
-            alert('Excel 解析组件尚未加载完成，请检查网络连接并刷新页面后重试。');
+            alert('Excel 解析组件尚未加载完成，请稍等 2 秒再点，或刷新网页重试。');
             return false;
         }
         return true;
@@ -1192,32 +1220,74 @@
             return;
         }
 
-        btnObj.innerText = '拉取中...';
+        const fileMeta = cloudFileMap[fileName] || {};
+        const errors = [];
+        let workbook = null;
+
         btnObj.disabled = true;
 
         try {
-            let response = null;
+            // 通道 1：同源 GitHub Pages 相对路径（最快、无跨域）
             if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+                btnObj.innerText = '拉取中(1/3)...';
                 try {
                     const relUrl = './' + encodeURIComponent(fileName) + '?t=' + Date.now();
-                    const res = await fetch(relUrl);
-                    if (res.ok) response = res;
+                    const res = await fetchWithTimeout(relUrl, 8000);
+                    if (res.ok) {
+                        const buf = await res.arrayBuffer();
+                        workbook = XLSX.read(buf, { type: 'array' });
+                    } else {
+                        errors.push(`通道1(Pages) HTTP ${res.status}`);
+                    }
                 } catch (e) {
-                    console.warn('相对路径拉取失败，尝试 raw 下载链接:', e);
+                    errors.push(`通道1(Pages) ${e.name === 'AbortError' ? '超时' : e.message}`);
                 }
             }
 
-            if (!response && cloudFileMap[fileName]) {
-                const rawRes = await fetch(cloudFileMap[fileName]);
-                if (rawRes.ok) response = rawRes;
+            // 通道 2：GitHub Git Blobs API（走 api.github.com，列表能刷出来说明此域名可直连，且不用等 Pages 发布生效）
+            if (!workbook && fileMeta.sha) {
+                btnObj.innerText = '备用通道(2/3)...';
+                try {
+                    const blobUrl = `https://api.github.com/repos/${GITHUB_USER}/${GITHUB_REPO}/git/blobs/${fileMeta.sha}`;
+                    const res = await fetchWithTimeout(blobUrl, 10000);
+                    if (res.ok) {
+                        const json = await res.json();
+                        if (json && json.content) {
+                            const b64 = String(json.content).replace(/\s/g, '');
+                            workbook = XLSX.read(b64, { type: 'base64' });
+                        } else {
+                            errors.push('通道2(API) 返回内容为空');
+                        }
+                    } else {
+                        errors.push(`通道2(API) HTTP ${res.status}`);
+                    }
+                } catch (e) {
+                    errors.push(`通道2(API) ${e.name === 'AbortError' ? '超时' : e.message}`);
+                }
             }
 
-            if (!response) {
-                throw new Error(`找不到文件 "${fileName}"，如果是刚上传到 GitHub，请等待 1~2 分钟后再试。`);
+            // 通道 3：jsDelivr 国内加速镜像兜底
+            if (!workbook) {
+                btnObj.innerText = '加速通道(3/3)...';
+                try {
+                    const cdnUrl = `https://cdn.jsdelivr.net/gh/${GITHUB_USER}/${GITHUB_REPO}/${encodeURIComponent(fileName)}`;
+                    const res = await fetchWithTimeout(cdnUrl, 10000);
+                    if (res.ok) {
+                        const buf = await res.arrayBuffer();
+                        workbook = XLSX.read(buf, { type: 'array' });
+                    } else {
+                        errors.push(`通道3(CDN) HTTP ${res.status}`);
+                    }
+                } catch (e) {
+                    errors.push(`通道3(CDN) ${e.name === 'AbortError' ? '超时' : e.message}`);
+                }
             }
 
-            const arrayBuffer = await response.arrayBuffer();
-            const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+            if (!workbook) {
+                throw new Error(`无法下载 "${fileName}"。\n尝试记录：\n- ${errors.join('\n- ')}\n\n如果刚上传表格，请等 1~2 分钟后重试。`);
+            }
+
+            btnObj.innerText = '解析中...';
             processWorkbook(workbook, fileName, '云端');
         } catch (error) {
             console.error(error);
@@ -1251,7 +1321,6 @@
         e.target.value = '';
     }
 
-    // 清洗图片 URL：补全协议、去除 _.webp、过滤掉非 URL 的文字内容
     function cleanImageUrl(raw) {
         if (!raw) return '';
         let s = String(raw).trim();
@@ -1303,7 +1372,6 @@
             const parsedQty = parseInt(rawQty, 10);
             const sysQty = isNaN(parsedQty) ? 0 : Math.max(0, parsedQty);
 
-            // 提取整行所有合法图片 URL（支持 图片链接、主图、以及后面隐藏的多图列）
             const imgs = [];
             const priorityImgCols = ['图片链接', '主图', '图片'];
             priorityImgCols.forEach(col => {
@@ -1315,7 +1383,6 @@
                 if (u && !imgs.includes(u)) imgs.push(u);
             });
 
-            // 如果“图片”列填的是文字说明（如“新法文”、“蓝”、“关注礼”），作为无图占位说明保留
             let imgNote = String(getCellValue(normRow, ['图片说明'])).trim();
             if (!imgNote && normRow['图片'] !== undefined) {
                 const rawPicCol = String(normRow['图片']).trim();
